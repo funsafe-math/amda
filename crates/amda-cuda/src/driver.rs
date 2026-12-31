@@ -79,7 +79,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Once, OnceLock};
 
-const CUDA_DRIVER_VERSION: c_int = 13050;
+pub const CUDA_DRIVER_VERSION: c_int = 13050;
 const CUDA_CONTEXT_API_VERSION: c_uint = 12000;
 const VMM_RECOMMENDED_GRANULARITY: usize = 2 * 1024 * 1024;
 static WARNED_NO_PTX: AtomicBool = AtomicBool::new(false);
@@ -3969,7 +3969,8 @@ pub extern "C" fn cuLaunchKernel(
     kernelParams: *mut *mut c_void,
     extra: *mut *mut c_void,
 ) -> CUresult {
-    ffi_try(|| {
+    let __t0 = std::time::Instant::now();
+    let __r = ffi_try(|| {
         if f.is_null() {
             return Err(CUresult::CUDA_ERROR_INVALID_HANDLE);
         }
@@ -4182,7 +4183,8 @@ pub extern "C" fn cuLaunchKernel(
                 ),
             );
         }
-        unsafe {
+        let __t1 = std::time::Instant::now();
+        let __res = unsafe {
             with_borrowed_launch_arg_slices(&func.metadata, kernelParams, extra, |refs| {
                 ctx.launch_kernel(
                     &func,
@@ -4194,8 +4196,33 @@ pub extern "C" fn cuLaunchKernel(
                 )
                 .map_err(map_runtime_err)
             })
+        };
+        if std::env::var_os("AMDA_LAUNCH_TRACE").is_some() {
+            eprintln!("LSUBMIT {}us pre {}us", __t1.elapsed().as_micros(), __t0.elapsed().as_micros() - __t1.elapsed().as_micros());
         }
-    })
+        __res
+    });
+    if std::env::var_os("AMDA_LAUNCH_TRACE").is_some() {
+        use std::cell::Cell;
+        thread_local! {
+            static N: Cell<u64> = const { Cell::new(0) };
+            static SUM: Cell<u64> = const { Cell::new(0) };
+            static MAX: Cell<u64> = const { Cell::new(0) };
+        }
+        let us = __t0.elapsed().as_micros() as u64;
+        N.with(|n| {
+            let i = n.get() + 1;
+            n.set(i);
+            SUM.with(|s| s.set(s.get() + us));
+            MAX.with(|m| m.set(m.get().max(us)));
+            if i <= 200 {
+                eprintln!("LTRACE #{} {}us", i, us);
+            } else if i % 1000 == 0 {
+                eprintln!("LTRACE agg n={} sum_us={} max_us={} avg_us={}", i, SUM.with(|s| s.get()), MAX.with(|m| m.get()), SUM.with(|s| s.get() / i));
+            }
+        });
+    }
+    __r
 }
 
 #[no_mangle]

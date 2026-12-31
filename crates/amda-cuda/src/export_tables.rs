@@ -109,15 +109,13 @@ static CONTEXT_STORAGE: ContextStorageTable = ContextStorageTable {
     reserved: None,
 };
 
-// NVIDIA libcuda 570.172.08 INTEGRITY_CHECK slot 1: the fixed record for
-// version % 10 in {0, 1}, with byte 7 patched to 0x18 before publishing.
-// ZLUDA dark_api integrity seed (libcuda.so 0x119c90), fed twice around the
-// record: ^0x36 in the first pass, ^0x5c in the second.
-const ZLUDA_SEED: [u8; 16] = [
+// cudart 13.x expands its 16-byte integrity seed (static cudart .rodata,
+// e.g. 0x9266c0 in libcumotion / 0x88420 in libcudart.so.13.0.96) through a
+// constant Feistel before feeding it. The first 16 output bytes are the feed
+// material for both passes (^0x36 first, ^0x5c second).
+const EXPANDED_FEED: [u8; 16] = [
     0x14, 0x6a, 0xdd, 0xae, 0x53, 0xa9, 0xa7, 0x52, 0xaa, 0x08, 0x41, 0x36, 0x0b, 0xf5, 0x5a, 0x9f,
 ];
-// ZLUDA libcuda.so link-time addresses mixed into the record: the export table
-// base (0x5633d78) plus two slots, and integrity_check's own entry (0x20c9ed0).
 
 fn current_process() -> u32 {
     std::process::id()
@@ -164,69 +162,44 @@ fn hash_finalize(state: &mut [u8; 66]) -> [u64; 2] {
     pass5(state)
 }
 
-// The record mixes the low 32 bits of pthread_self.
-fn current_thread_handle() -> u32 {
-    #[cfg(target_os = "linux")]
-    {
-        extern "C" {
-            fn pthread_self() -> u64;
-        }
-        unsafe { pthread_self() as u32 }
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        current_process()
-    }
-}
 
-// Per-node 28-byte chunk: 16B at node+0xc06, u32 at node+0xc70, u64 at
-// node+0xc68. AMDA exposes the same identity as the device UUID plus the PCI
-// domain/bus/device; unknown devices contribute zeros.
-// cudart's per-device integrity chunk: a fixed "PCI:"-tagged 28-byte blob the
-// static runtime feeds for every device (observed identical across runs and
-// independent of the device UUID/PCI ids). AMDA must publish the same bytes.
-
-fn device_node_chunk(dev: u32) -> [u8; 28] {
+// cudart's per-device integrity blob: the 16-byte device UUID (cudart copies
+// the driver's cuDeviceGetUuid result to dev+0x150) followed by two zero
+// fields (dev+0x290 u32, dev+0x288 u64) on the observed iGPU.
+fn device_blob(dev: u32) -> [u8; 28] {
     let mut out = [0u8; 28];
-    eprintln!("DNC dev={} ", dev);
     if let Ok(info) = crate::driver::get_device_info(dev as usize) {
-        eprintln!("DNC ok uuid={:x?}", &crate::driver::device_uuid(&info));
         out[0..16].copy_from_slice(&crate::driver::device_uuid(&info));
-        let p = crate::driver::pci_address(&info);
-        let (dom, bus, dev) = if p.domain == 0 && p.bus == 0 && p.device == 0 {
-            (0u32, 0x64u32, 0u32)
-        } else {
-            (p.domain as u32, p.bus as u32, p.device as u32)
-        };
-        out[16..20].copy_from_slice(&dom.to_ne_bytes());
-        out[20..24].copy_from_slice(&bus.to_ne_bytes());
-        out[24..28].copy_from_slice(&dev.to_ne_bytes());
     }
     out
 }
 
-// dark_api INTEGRITY_CHECK hash, libcuda 570.172.08 slot 1 (0x3c0b30):
-// a two-pass custom hash over the expanded key, the process record and node
-// chunks, published for every version the static cudart probes.
+// Mirrors the static cudart 13.x integrity computation exactly (disasm of
+// libcudart 13.0.96 0x3cd40-0x3d330 / libcumotion 0x88d120-0x88d870):
+//   pass 1: EXPANDED_FEED^0x36, then a 48-byte record
+//           [driver_version, probed_version, pid, pthread_self_lo,
+//            &CUDART table, &INTEGRITY_CHECK table, integrity_check, time],
+//           then one 28-byte device blob per device;
+//   pass 2: EXPANDED_FEED^0x5c followed by the pass-1 digest, after zeroing
+//           state[0x00..0x10) and state[0x30..0x42).
+// cudart compares only the third probe's output (the last version), so the
+// version argument is fed as-is; the compared call carries the final version.
 fn integrity_hash(version: u32, unix_seconds: u64) -> [u64; 2] {
-    // Full path for every probe. cudart only compares the third call's output,
-    // but the digest must be reproducible for the version actually passed.
     STREAM.with(|s| s.borrow_mut().clear());
     let mut state = [0u8; 66];
-    for byte in ZLUDA_SEED {
+    for byte in EXPANDED_FEED {
         hash_update(&mut state, byte ^ 0x36);
     }
-    hash_update(&mut state, 0xfa);
-    hash_update(&mut state, 0x32);
-    hash_update(&mut state, 0x00);
-    hash_update(&mut state, 0x00);
+    for byte in crate::driver::CUDA_DRIVER_VERSION.to_ne_bytes() {
+        hash_update(&mut state, byte);
+    }
     for byte in version.to_ne_bytes() {
         hash_update(&mut state, byte);
     }
     for byte in current_process().to_ne_bytes() {
         hash_update(&mut state, byte);
     }
-    for byte in current_thread_handle().to_ne_bytes() {
+    for byte in current_thread().to_ne_bytes() {
         hash_update(&mut state, byte);
     }
     for byte in (ptr::addr_of!(CUDART) as u64).to_ne_bytes() {
@@ -241,17 +214,17 @@ fn integrity_hash(version: u32, unix_seconds: u64) -> [u64; 2] {
     for byte in unix_seconds.to_ne_bytes() {
         hash_update(&mut state, byte);
     }
-    for byte in device_node_chunk(0) {
-        hash_update(&mut state, byte);
+    for dev in 0..device_count() {
+        for byte in device_blob(dev) {
+            hash_update(&mut state, byte);
+        }
     }
-    eprintln!("ST v={} st={:x?}", version, state);
     let digest = hash_finalize(&mut state);
-    eprintln!("FP v={} fp={:016x} {:016x}", version, digest[0], digest[1]);
-    // cudart's between-pass reset (gate 0x3ff32 -> 0x20d60): zero st[0x00..0x10)
-    // and st[0x30..0x42); st[0x10..0x30) keeps the pass-1 residue deliberately.
+    // cudart's between-pass reset: zero st[0x00..0x10) and st[0x30..0x42);
+    // st[0x10..0x30) keeps the pass-1 residue deliberately.
     state[0x00..0x10].fill(0);
     state[0x30..0x42].fill(0);
-    for byte in ZLUDA_SEED {
+    for byte in EXPANDED_FEED {
         hash_update(&mut state, byte ^ 0x5c);
     }
     for byte in digest.iter().flat_map(|word| word.to_ne_bytes()) {
@@ -802,14 +775,14 @@ mod dbgfix {
         let rec = hx("fa320000fc320000ae3d07000080f1f7000d5ff7ff7f0000480c5ff7ff7f0000606928f7ff7f0000d7f72e6b00000000");
         let ch = hx("5043493a000000640000000000000000000000006400000000000000");
         let mut st = [0u8; 66];
-        for b in ZLUDA_SEED { integrity_check_single_pass(&mut st, b ^ 0x36); }
+        for b in EXPANDED_FEED { integrity_check_single_pass(&mut st, b ^ 0x36); }
         for b in rec { integrity_check_single_pass(&mut st, b); }
         for b in ch { integrity_check_single_pass(&mut st, b); }
         eprintln!("POSTFEED={:x?}", &st);
         let d1 = hash_finalize(&mut st);
         eprintln!("D1={:016x}{:016x}", d1[0], d1[1]);
         st[0x00..0x10].fill(0); st[0x30..].fill(0);
-        for b in ZLUDA_SEED { integrity_check_single_pass(&mut st, b ^ 0x5c); }
+        for b in EXPANDED_FEED { integrity_check_single_pass(&mut st, b ^ 0x5c); }
         for b in d1.iter().flat_map(|w| w.to_ne_bytes()) { integrity_check_single_pass(&mut st, b); }
         let a = hash_finalize(&mut st);
         eprintln!("FIXED={:016x}{:016x}", a[0], a[1]);

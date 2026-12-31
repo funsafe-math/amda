@@ -2239,6 +2239,14 @@ impl Context {
         stream: Option<Stream>,
         arg_slices: &[&[u8]],
     ) -> Result<(), RuntimeError> {
+        if std::env::var_os("AMDA_LAUNCH_TRACE").is_some() {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static N: AtomicU64 = AtomicU64::new(0);
+            let i = N.fetch_add(1, Ordering::Relaxed) + 1;
+            if i <= 200 || i % 1000 == 0 {
+                eprintln!("RTLAUNCH #{}", i);
+            }
+        }
         if grid_dim.contains(&0) || block_dim.contains(&0) {
             return Err(RuntimeError::InvalidArgument(
                 "grid and block dimensions must be >= 1".to_owned(),
@@ -3105,9 +3113,11 @@ impl Context {
             }
         };
 
-        if let Err(wait_err) = self.backend.signal_wait(sig, 0) {
-            // Quarantine/leak `sig` and `kernarg_ptr` while a hung GPU might still access them!
-            return Err(wait_err.into());
+        if std::env::var_os("AMDA_NO_WAIT").is_none() {
+            if let Err(wait_err) = self.backend.signal_wait(sig, 0) {
+                // Quarantine/leak `sig` and `kernarg_ptr` while a hung GPU might still access them!
+                return Err(wait_err.into());
+            }
         }
 
         if let Some((start_us, host_t0)) = prof_ts {
